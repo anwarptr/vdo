@@ -3848,6 +3848,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -3866,6 +3867,29 @@ import java.util.Locale
 class SafeRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
     init {
         setEnableDecoderFallback(true)
+    }
+
+    // Always output decoded PCM. Many TV boxes (e.g. Amlogic TX3) report Dolby/DTS
+    // passthrough support over HDMI, but the TV/receiver plays silence. A sink built
+    // without a Context only advertises PCM, so ExoPlayer never tries passthrough.
+    @Suppress("DEPRECATION")
+    override fun buildAudioSink(
+        context: Context,
+        enableFloatOutput: Boolean,
+        enableAudioTrackPlaybackParams: Boolean
+    ): AudioSink {
+        return DefaultAudioSink.Builder()
+            .setEnableFloatOutput(enableFloatOutput)
+            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+            .build()
+    }
+
+    // Hide the box's own Dolby/DTS MediaCodec decoders (often unlicensed stubs that
+    // decode to silence) so those tracks go to the FFmpeg software decoder instead.
+    private fun isDolbyOrDts(mime: String): Boolean {
+        val m = mime.lowercase(Locale.US)
+        return m.startsWith("audio/ac3") || m.startsWith("audio/eac3") || m.startsWith("audio/ac4") ||
+            m.startsWith("audio/true-hd") || m.startsWith("audio/vnd.dts") || m.startsWith("audio/mhm1")
     }
 
     override fun buildVideoRenderers(
@@ -3902,11 +3926,15 @@ class SafeRenderersFactory(context: Context) : DefaultRenderersFactory(context) 
         eventListener: AudioRendererEventListener,
         out: ArrayList<Renderer>
     ) {
-        // 1. Hardware MediaCodec audio renderers (AAC, MP3, hardware AC3)
+        // 1. Hardware MediaCodec audio renderers (AAC, MP3, Opus...), Dolby/DTS excluded
+        val filteredSelector = MediaCodecSelector { mime, secure, tunneling ->
+            if (isDolbyOrDts(mime)) emptyList()
+            else mediaCodecSelector.getDecoderInfos(mime, secure, tunneling)
+        }
         super.buildAudioRenderers(
             context,
             EXTENSION_RENDERER_MODE_OFF,
-            mediaCodecSelector,
+            filteredSelector,
             enableDecoderFallback,
             audioSink,
             eventHandler,
@@ -4034,6 +4062,25 @@ class TvReceiverActivity : Activity() {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     isPlaybackPlaying = isPlaying
                     updateOsdProgress()
+                }
+
+                override fun onTracksChanged(tracks: Tracks) {
+                    val p = exoPlayer ?: return
+                    val audio = trackChoices(p, C.TRACK_TYPE_AUDIO)
+                    if (audio.isEmpty()) {
+                        if (tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO }) {
+                            showHud("🔇", "Audio format not supported on this TV")
+                        }
+                        return
+                    }
+                    if (selectedIndex(audio) < 0) {
+                        if (autoFixedAudio) return
+                        autoFixedAudio = true
+                        applyTrack(p, C.TRACK_TYPE_AUDIO, audio[0])
+                    } else if (audio.size > 1 && !announcedTracks) {
+                        announcedTracks = true
+                        showHud("🔊", "Audio: ${audio[selectedIndex(audio)].label} (${audio.size} tracks, Menu to change)")
+                    }
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
@@ -4313,6 +4360,8 @@ class TvReceiverActivity : Activity() {
                     val host = phoneHost ?: return
                     val streamUrl = "http://${formatHost(host)}:$phonePort/stream?t=$lastSeq"
                     val mediaItem = MediaItem.fromUri(streamUrl)
+                    announcedTracks = false
+                    autoFixedAudio = false
                     player.setMediaItem(mediaItem)
                     player.prepare()
                     player.play()
@@ -4482,6 +4531,16 @@ class TvReceiverActivity : Activity() {
                     val name = Locale(it).displayLanguage
                     if (parts.none { p -> p.equals(name, true) }) parts.add(name)
                 }
+                if (type == C.TRACK_TYPE_AUDIO) {
+                    val mime = f.sampleMimeType ?: ""
+                    when {
+                        mime.startsWith("audio/eac3") -> parts.add("Dolby Digital+")
+                        mime.startsWith("audio/ac3") -> parts.add("Dolby Digital")
+                        mime.startsWith("audio/true-hd") -> parts.add("TrueHD")
+                        mime.startsWith("audio/vnd.dts") -> parts.add("DTS")
+                        mime.startsWith("audio/mp4a") -> parts.add("AAC")
+                    }
+                }
                 if (type == C.TRACK_TYPE_AUDIO && f.channelCount > 0) {
                     parts.add(when (f.channelCount) { 1 -> "Mono"; 2 -> "Stereo"; 6 -> "5.1"; 8 -> "7.1"; else -> "${f.channelCount}ch" })
                 }
@@ -4538,6 +4597,8 @@ class TvReceiverActivity : Activity() {
     }
 
     private var trackDialog: AlertDialog? = null
+    private var announcedTracks = false
+    private var autoFixedAudio = false
 
     private fun showTrackMenu() {
         val player = exoPlayer ?: return
