@@ -1713,6 +1713,41 @@ fun QuickModifiersCard(currentSpeed: Float, currentAspect: String) {
                     }
                 }
             }
+
+            Column {
+                Text("Audio & Subtitles", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = GtvTextSecondary)
+                Spacer(Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            CastServerService.pushCommand("cycleAudio")
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, GtvBorder),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("🔊 Audio Track", fontSize = 12.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            CastServerService.pushCommand("cycleSubtitle")
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, GtvBorder),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("💬 Subtitles", fontSize = 12.sp) }
+                }
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        CastServerService.pushCommand("tracks")
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, GtvBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Open track menu on TV", fontSize = 12.sp) }
+            }
         }
     }
 }
@@ -3778,6 +3813,7 @@ package com.example.lancasttv
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -3802,7 +3838,10 @@ import android.widget.TextView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -4280,7 +4319,7 @@ class TvReceiverActivity : Activity() {
                     showHud("▶", "Playing")
                 }
                 "play" -> {
-                    player.play()
+                    resumePlayback(player)
                     showHud("▶", "Play")
                 }
                 "pause" -> {
@@ -4288,14 +4327,19 @@ class TvReceiverActivity : Activity() {
                     showHud("⏸", "Paused")
                 }
                 "toggle" -> {
-                    if (player.isPlaying) {
+                    // Use playWhenReady (the user's intent), not isPlaying: isPlaying is false
+                    // while buffering or after a stream error, which made resume a no-op.
+                    if (player.playWhenReady && player.playbackState != Player.STATE_IDLE && player.playbackState != Player.STATE_ENDED) {
                         player.pause()
                         showHud("⏸", "Paused")
                     } else {
-                        player.play()
+                        resumePlayback(player)
                         showHud("▶", "Play")
                     }
                 }
+                "cycleAudio" -> cycleTrack(player, C.TRACK_TYPE_AUDIO)
+                "cycleSubtitle" -> cycleTrack(player, C.TRACK_TYPE_TEXT)
+                "tracks" -> showTrackMenu()
                 "seekRelative" -> {
                     val newPos = maxOf(0L, minOf(player.duration, player.currentPosition + (value * 1000).toLong()))
                     player.seekTo(newPos)
@@ -4408,6 +4452,122 @@ class TvReceiverActivity : Activity() {
         }
     }
 
+    // Resume even if the player dropped to IDLE (e.g. the phone's stream connection
+    // timed out during a long pause) or reached the end.
+    private fun resumePlayback(player: ExoPlayer) {
+        if (!isPlayerActive) return
+        when (player.playbackState) {
+            Player.STATE_IDLE -> {
+                val pos = player.currentPosition
+                player.prepare()
+                if (pos > 0) player.seekTo(pos)
+            }
+            Player.STATE_ENDED -> player.seekTo(0)
+        }
+        player.play()
+    }
+
+    private data class TrackChoice(val group: Tracks.Group, val index: Int, val label: String)
+
+    private fun trackChoices(player: ExoPlayer, type: Int): List<TrackChoice> {
+        val out = mutableListOf<TrackChoice>()
+        for (group in player.currentTracks.groups) {
+            if (group.type != type) continue
+            for (i in 0 until group.length) {
+                if (!group.isTrackSupported(i)) continue
+                val f = group.getTrackFormat(i)
+                val parts = mutableListOf<String>()
+                f.label?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+                f.language?.takeIf { it.isNotBlank() && it != "und" }?.let {
+                    val name = Locale(it).displayLanguage
+                    if (parts.none { p -> p.equals(name, true) }) parts.add(name)
+                }
+                if (type == C.TRACK_TYPE_AUDIO && f.channelCount > 0) {
+                    parts.add(when (f.channelCount) { 1 -> "Mono"; 2 -> "Stereo"; 6 -> "5.1"; 8 -> "7.1"; else -> "${f.channelCount}ch" })
+                }
+                val label = if (parts.isEmpty()) "Track ${out.size + 1}" else parts.joinToString(" · ")
+                out.add(TrackChoice(group, i, label))
+            }
+        }
+        return out
+    }
+
+    private fun selectedIndex(choices: List<TrackChoice>): Int =
+        choices.indexOfFirst { it.group.isTrackSelected(it.index) }
+
+    private fun applyTrack(player: ExoPlayer, type: Int, choice: TrackChoice?) {
+        val b = player.trackSelectionParameters.buildUpon()
+        if (choice == null) {
+            b.clearOverridesOfType(type).setTrackTypeDisabled(type, true)
+        } else {
+            b.setTrackTypeDisabled(type, false)
+                .setOverrideForType(TrackSelectionOverride(choice.group.mediaTrackGroup, choice.index))
+        }
+        player.trackSelectionParameters = b.build()
+    }
+
+    private fun cycleTrack(player: ExoPlayer, type: Int) {
+        val choices = trackChoices(player, type)
+        val isText = type == C.TRACK_TYPE_TEXT
+        val icon = if (isText) "💬" else "🔊"
+        if (choices.isEmpty()) {
+            showHud(icon, if (isText) "No subtitles in this video" else "No audio tracks")
+            return
+        }
+        val textOff = isText && player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+        val cur = if (textOff) -1 else selectedIndex(choices)
+        if (isText) {
+            // Off -> track 1 -> track 2 -> ... -> Off
+            val next = cur + 1
+            if (next >= choices.size) {
+                applyTrack(player, type, null)
+                showHud(icon, "Subtitles Off")
+            } else {
+                applyTrack(player, type, choices[next])
+                showHud(icon, choices[next].label)
+            }
+        } else {
+            if (choices.size == 1) {
+                showHud(icon, "Only one audio track: ${choices[0].label}")
+                return
+            }
+            val next = (cur + 1) % choices.size
+            applyTrack(player, type, choices[next])
+            showHud(icon, "Audio: ${choices[next].label}")
+        }
+    }
+
+    private var trackDialog: AlertDialog? = null
+
+    private fun showTrackMenu() {
+        val player = exoPlayer ?: return
+        if (!isPlayerActive) return
+        trackDialog?.dismiss()
+        val audio = trackChoices(player, C.TRACK_TYPE_AUDIO)
+        val subs = trackChoices(player, C.TRACK_TYPE_TEXT)
+        val items = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+        val curAudio = selectedIndex(audio)
+        audio.forEachIndexed { i, c ->
+            items.add((if (i == curAudio) "● " else "○ ") + "Audio: " + c.label)
+            actions.add { applyTrack(player, C.TRACK_TYPE_AUDIO, c); showHud("🔊", "Audio: ${c.label}") }
+        }
+        val textOff = player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+        val curSub = if (textOff) -1 else selectedIndex(subs)
+        items.add((if (curSub < 0) "● " else "○ ") + "Subtitles: Off")
+        actions.add { applyTrack(player, C.TRACK_TYPE_TEXT, null); showHud("💬", "Subtitles Off") }
+        subs.forEachIndexed { i, c ->
+            items.add((if (i == curSub) "● " else "○ ") + "Subtitles: " + c.label)
+            actions.add { applyTrack(player, C.TRACK_TYPE_TEXT, c); showHud("💬", c.label) }
+        }
+        trackDialog = AlertDialog.Builder(this)
+            .setTitle("Audio & Subtitles")
+            .setItems(items.toTypedArray()) { d, which -> actions[which](); d.dismiss() }
+            .setNegativeButton("Close", null)
+            .create()
+        trackDialog?.show()
+    }
+
     private fun reportStatusToPhone() {
         val host = phoneHost ?: return
         try {
@@ -4451,23 +4611,50 @@ class TvReceiverActivity : Activity() {
         } catch (_: Exception) {}
     }
 
-    // Physical TV Remote Hardware Keys Handling
+    // Physical TV Remote Hardware Keys Handling.
+    // Handled in dispatchKeyEvent so no focused view can swallow them first, and both
+    // DOWN and UP are consumed so the system never re-routes an unhandled UP as a media key.
+    private val toggleKeys = setOf(
+        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_SPACE,
+        KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE,
+        KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK, KeyEvent.KEYCODE_CAPTIONS,
+        KeyEvent.KEYCODE_PROG_RED, KeyEvent.KEYCODE_PROG_GREEN, KeyEvent.KEYCODE_PROG_YELLOW,
+        KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO
+    )
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Let the track dialog handle its own D-pad navigation.
+        if (trackDialog?.isShowing == true) return super.dispatchKeyEvent(event)
+        if (event.keyCode in toggleKeys) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                handleRemoteKey(event.keyCode, event)
+            } else if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 3 &&
+                (event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode == KeyEvent.KEYCODE_ENTER)) {
+                // Long-press OK: open the audio/subtitle menu. Undo the toggle from the first press.
+                executeRemoteCommand("toggle", 0.0, "")
+                executeRemoteCommand("tracks", 0.0, "")
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun handleRemoteKey(keyCode: Int, event: KeyEvent) {
+        when (keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY -> executeRemoteCommand("play", 0.0, "")
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> executeRemoteCommand("pause", 0.0, "")
+            KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK, KeyEvent.KEYCODE_PROG_GREEN -> executeRemoteCommand("cycleAudio", 0.0, "")
+            KeyEvent.KEYCODE_CAPTIONS, KeyEvent.KEYCODE_PROG_YELLOW -> executeRemoteCommand("cycleSubtitle", 0.0, "")
+            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_PROG_RED -> {
+                if (isPlayerActive) executeRemoteCommand("tracks", 0.0, "") else executeRemoteCommand("menu", 0.0, "")
+            }
+            else -> executeRemoteCommand("toggle", 0.0, "")
+        }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_CENTER,
-            KeyEvent.KEYCODE_ENTER,
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                executeRemoteCommand("toggle", 0.0, "")
-                return true
-            }
-            KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                executeRemoteCommand("play", 0.0, "")
-                return true
-            }
-            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                executeRemoteCommand("pause", 0.0, "")
-                return true
-            }
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_MEDIA_REWIND -> {
                 executeRemoteCommand("seekRelative", -10.0, "")
@@ -4495,10 +4682,6 @@ class TvReceiverActivity : Activity() {
                     return true
                 }
             }
-            KeyEvent.KEYCODE_MENU -> {
-                executeRemoteCommand("menu", 0.0, "")
-                return true
-            }
         }
         return super.onKeyDown(keyCode, event)
     }
@@ -4508,6 +4691,7 @@ class TvReceiverActivity : Activity() {
         mainHandler.removeCallbacks(clockRunnable)
         mainHandler.removeCallbacks(osdHideRunnable)
         mainHandler.removeCallbacks(hudHideRunnable)
+        trackDialog?.dismiss()
         try { discoveryListener?.let { nsdManager.stopServiceDiscovery(it) } } catch (_: Exception) {}
         exoPlayer?.release()
         exoPlayer = null
